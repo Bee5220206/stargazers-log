@@ -1,0 +1,305 @@
+# coding:gbk
+# 排单策略（精准触发优化版 · 毫秒级连发 + 50ms重试防重入 + 资金截断自动停止 + 在途单防重复）
+# 发送顺序固定：g1 → g2 → g3 → g4 → g5
+
+import time
+
+class StrategyState:
+    pass
+
+G = StrategyState()
+
+def init(C):
+    G.acct = '6666'
+    G.acct_type = 'STOCK'
+    G.stock = '159792.SZ'
+    G.market = 'SZ'
+
+    # 第1组：+2 ~ -12，每档 1 笔 × 20 万
+    G.g1_high_offset = -6
+    G.g1_low_offset = G.g1_high_offset-14
+    G.g1_per_order = 200000
+    G.g1_orders_per_price = 1
+
+    # 第2组：-2 ~ -3，每档 3 笔 × 40 万
+    G.g2_high_offset = G.g1_high_offset-2
+    G.g2_low_offset = G.g2_high_offset-2
+    G.g2_per_order = 400000
+    G.g2_orders_per_price = 2
+
+    # 第3组：-4 ~ -8，每档 6 笔 × 80 万
+    G.g3_high_offset = G.g2_low_offset 
+    G.g3_low_offset = G.g3_high_offset-5
+    G.g3_per_order = 800000
+    G.g3_orders_per_price = 6
+
+    # 第4组：-9 ~ -10，每档 2 笔 × 80 万
+    G.g4_high_offset = G.g3_low_offset-1
+    G.g4_low_offset = G.g4_high_offset-2
+    G.g4_per_order = 400000
+    G.g4_orders_per_price = 4
+
+    # 第5组：-11 ~ -12，每档 1 笔 × 80 万
+    G.g5_high_offset = G.g4_low_offset-1
+    G.g5_low_offset = G.g5_high_offset-2
+    G.g5_per_order = 400000
+    G.g5_orders_per_price = 2
+
+    G.min_cash_limit = 0
+
+    # 运行时状态
+    G.done = False
+    G.trading_date = ""
+    G.batch_round = 0
+    G.max_rounds = 20
+    G.in_batch = False
+    G.cached_orders = None
+    G.total_order_value = 0.0
+
+    try:
+        C.set_account(G.acct)
+        print(f"交易账号已设置: {G.acct}")
+    except Exception as e:
+        print(f"set_account 异常: {e}")
+
+    print(f"策略初始化：标的 {G.stock}, 账号 {G.acct}")
+
+    try:
+        C.run_time("timer_order", "50nMilliSecond", "2023-01-01 09:00:00", G.market)
+        print("定时器已注册：50ms 周期")
+    except Exception as e:
+        print(f"run_time 注册失败: {e}")
+
+
+def after_init(C):
+    print("after_init 完成")
+
+
+def is_trading_day(date_compact):
+    try:
+        cal = get_trading_calendar('SZ', date_compact, date_compact)
+        return bool(cal)
+    except Exception:
+        return False
+
+
+def build_orders(C, pre_close_mill):
+    orders = []
+
+    # 第1组
+    for off in range(G.g1_high_offset, G.g1_low_offset - 1, -1):
+        price = (pre_close_mill + off) / 1000.0
+        for _ in range(G.g1_orders_per_price):
+            orders.append((price, G.g1_per_order, 1))
+
+    # 第2组
+    for off in range(G.g2_high_offset, G.g2_low_offset - 1, -1):
+        price = (pre_close_mill + off) / 1000.0
+        for _ in range(G.g2_orders_per_price):
+            orders.append((price, G.g2_per_order, 2))
+
+    # 第3组
+    for off in range(G.g3_high_offset, G.g3_low_offset - 1, -1):
+        price = (pre_close_mill + off) / 1000.0
+        for _ in range(G.g3_orders_per_price):
+            orders.append((price, G.g3_per_order, 3))
+
+    # 第4组
+    for off in range(G.g4_high_offset, G.g4_low_offset - 1, -1):
+        price = (pre_close_mill + off) / 1000.0
+        for _ in range(G.g4_orders_per_price):
+            orders.append((price, G.g4_per_order, 4))
+
+    # 第5组
+    for off in range(G.g5_high_offset, G.g5_low_offset - 1, -1):
+        price = (pre_close_mill + off) / 1000.0
+        for _ in range(G.g5_orders_per_price):
+            orders.append((price, G.g5_per_order, 5))
+
+    return orders
+
+
+def has_pending_orders():
+    """存在本标的在途（未终结）订单则返回 True"""
+    try:
+        lst = get_trade_detail_data(G.acct, G.acct_type, 'ORDER')
+        if not lst:
+            return False
+        for o in lst:
+            code = getattr(o, 'm_strInstrumentID', '')
+            if G.stock.split('.')[0] not in str(code):
+                continue
+            st = getattr(o, 'm_nOrderStatus', -1)
+            if st in (50, 51, 52, 55):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def check_batch_accepted(expected):
+    """按比例判定本轮是否受理；未回全返回 False（继续等）"""
+    try:
+        lst = get_trade_detail_data(G.acct, G.acct_type, 'ORDER')
+        if not lst:
+            return False
+        ok = 0
+        bad = 0
+        for o in lst:
+            code = getattr(o, 'm_strInstrumentID', '')
+            if G.stock.split('.')[0] not in str(code):
+                continue
+            vol = getattr(o, 'm_nVolume', 0) or getattr(o, 'm_nVolumeTotalOriginal', 0)
+            if vol < 100:
+                continue
+            st = getattr(o, 'm_nOrderStatus', -1)
+            ss = getattr(o, 'm_strStatus', '')
+            if st in (56, 57) or '废' in str(ss) or '拒' in str(ss):
+                bad += 1
+            elif st in (50, 51, 53):
+                ok += 1
+        if ok + bad >= expected:
+            return ok >= max(1, int(expected * 0.9))
+        return False
+    except Exception:
+        return False
+
+
+def do_batch_order(C):
+    if G.in_batch:
+        return
+    G.in_batch = True
+
+    try:
+        now_date = time.strftime("%Y-%m-%d")
+        now_date_compact = time.strftime("%Y%m%d")
+        now_time = time.strftime("%H:%M:%S")
+        now_ms = int(time.time() * 1000) % 1000
+
+        if not is_trading_day(now_date_compact):
+            print(f"[{now_date}] 非交易日，跳过")
+            G.done = True
+            G.trading_date = now_date
+            return
+
+        # 构建并缓存订单（只算一次）
+        if not G.cached_orders:
+            detail = C.get_instrumentdetail(G.stock)
+            if not detail:
+                return
+            pre_close = detail.get('PreClose', 0)
+            if pre_close <= 0:
+                return
+
+            pre_close_mill = int(round(pre_close * 1000))
+            G.cached_orders = build_orders(C, pre_close_mill)
+            G.total_order_value = sum(p * v for p, v, _ in G.cached_orders)
+
+            g1_cnt = sum(1 for o in G.cached_orders if o[2] == 1)
+            g2_cnt = sum(1 for o in G.cached_orders if o[2] == 2)
+            g3_cnt = sum(1 for o in G.cached_orders if o[2] == 3)
+            g4_cnt = sum(1 for o in G.cached_orders if o[2] == 4)
+            g5_cnt = sum(1 for o in G.cached_orders if o[2] == 5)
+            print(f"[{now_time}.{now_ms:03d}] 昨收 {pre_close:.3f}, 共 {len(G.cached_orders)} 笔 "
+                  f"(第1组 {g1_cnt}，第2组 {g2_cnt}，第3组 {g3_cnt}，第4组 {g4_cnt}，第5组 {g5_cnt})")
+            print(f"  全量单需资金: {G.total_order_value:.2f}")
+
+        # 读取最新可用资金
+        account_list = get_trade_detail_data(G.acct, G.acct_type, 'account')
+        if not account_list:
+            return
+        remaining_budget = account_list[0].m_dAvailable
+
+        if G.batch_round == 0:
+            print(f"  当前可用资金: {remaining_budget:.2f}")
+
+        total_sent = 0
+        stop_reason = ""
+        t0 = time.time()
+        has_valid_order = False
+
+        # 核心发送循环：固定顺序 g1 → g2 → g3 → g4 → g5
+        for idx, (price, vol, grp) in enumerate(G.cached_orders):
+            order_cost = price * vol
+
+            # 【关键拦截】实时校验可用资金，不够立即中断
+            if remaining_budget < (order_cost + G.min_cash_limit):
+                stop_reason = f"资金不足，中断于第 {idx+1} 笔(g{grp})"
+                break
+
+            remark = f"BIG_排单_g{grp}_{price:.3f}_{idx}"
+            try:
+                passorder(23, 1101, G.acct, G.stock, 11,
+                          price, vol, remark, 2, remark, C)
+            except Exception:
+                pass
+
+            total_sent += 1
+            remaining_budget -= order_cost
+            has_valid_order = True
+
+        elapsed_ms = (time.time() - t0) * 1000
+
+        if not has_valid_order:
+            print(f"[{time.strftime('%H:%M:%S')}] 资金严重不足，一笔都发不出。停止。")
+            G.done = True
+            G.trading_date = now_date
+            return
+
+        # 发完后查柜台，判断是否成功受理
+        time.sleep(0.05)
+        accepted = check_batch_accepted(total_sent)
+
+        if accepted:
+            print(f"[{time.strftime('%H:%M:%S')}] 柜台已受理(发单 {total_sent} 笔, 耗时 {elapsed_ms:.0f}ms)，停止重试。")
+            if stop_reason:
+                print(f"  {stop_reason}")
+            G.done = True
+            G.trading_date = now_date
+        else:
+            # 【在途单防重复】有在途就只等不发，不增轮次
+            if has_pending_orders():
+                print(f"[{time.strftime('%H:%M:%S')}] 存在在途订单，等待回报，本轮不重发")
+                return
+
+            G.batch_round += 1
+            msg = f"未受理(发单 {total_sent} 笔, 耗时 {elapsed_ms:.0f}ms)"
+            if stop_reason:
+                msg += f" [注意: {stop_reason}]"
+            print(f"[{time.strftime('%H:%M:%S')}] {msg}，第 {G.batch_round} 轮重试...")
+
+            if G.batch_round >= G.max_rounds:
+                print(f"[{time.strftime('%H:%M:%S')}] 达到最大重试轮次 {G.max_rounds}，最终放弃。")
+                G.done = True
+                G.trading_date = now_date
+
+    finally:
+        G.in_batch = False
+
+
+def timer_order(C):
+    now = time.time()
+    lt = time.localtime(now)
+    ms_of_day = ((lt.tm_hour * 60 + lt.tm_min) * 60 + lt.tm_sec) * 1000 + int(now * 1000) % 1000
+    START_MS = (8 * 3600 + 50 * 60) * 1000 + 900   # 08:50:00.900
+    END_MS   = (9 * 3600 + 15 * 60) * 1000          # 09:15:00.000
+    now_date = time.strftime("%Y-%m-%d")
+
+    if ms_of_day < START_MS:
+        return
+    if ms_of_day >= END_MS:
+        return
+    if G.done and G.trading_date == now_date:
+        return
+
+    do_batch_order(C)
+
+
+def orderError_callback(C, orderArgs, errMsg):
+    now_int = int(time.strftime("%H%M%S"))
+    if now_int >= 85000 or "未到开市时间" not in errMsg:
+        print(f"【下单异常】{errMsg}")
+
+
+def handlebar(C, _=None):
+    pass
