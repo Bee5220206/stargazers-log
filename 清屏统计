@@ -1,0 +1,164 @@
+# coding=gbk
+import time
+import os
+
+def init(C):
+    # 1. 基础配置
+    C.acct = ''
+    C.acct_type = 'STOCK'
+    C.stock = '159792.SZ'
+    C.last_available = -1.0
+    C.pre_close = None  # 昨收盘价缓存
+
+    # 2. 绑定账号
+    C.set_account(C.acct)
+
+    # 3. 行情订阅（保持底层引擎活跃，确保账户回调不会因为休眠而失效）
+    try:
+        C.subID = C.subscribe_whole_quote([C.stock], callback=None)
+    except Exception as e:
+        print(f"行情订阅失败: {e}")
+
+    # 3.1 获取昨收盘价
+    try:
+        tick = C.get_full_tick([C.stock])
+        if tick and C.stock in tick:
+            C.pre_close = float(tick[C.stock].get('lastClose', 0) or 0)
+    except Exception as e:
+        print(f"获取昨收盘价失败: {e}")
+
+    if not C.pre_close:
+        # 兜底：用行情数据接口取日线昨收
+        try:
+            data = C.get_market_data_ex([], [C.stock], period='1d', count=2)
+            if data and C.stock in data and len(data[C.stock]) > 0:
+                C.pre_close = float(data[C.stock]['close'].iloc[-2])
+        except Exception as e:
+            print(f"兜底获取昨收盘价失败: {e}")
+
+    # 4. 启动时的首次打印
+    print(f"\n[{time.strftime('%H:%M:%S')}] ====== 策略启动，初次统计 ======")
+    print_active_orders(C)
+    print(f"[{time.strftime('%H:%M:%S')}] ====== 委托分档统计初始化完成 ======\n")
+
+
+def handlebar(C):
+    # 必须保留的空函数，防止部分版本引擎报错
+    pass
+
+
+def _clear_log():
+    """打印前清空 QMT 日志窗口"""
+    try:
+        os.system('cls' if os.name == 'nt' else 'clear')
+    except Exception:
+        # 兜底：ANSI 清屏序列
+        try:
+            print('\033[2J\033[H', end='')
+        except Exception:
+            pass
+
+
+def account_callback(C, accountInfo):
+    """账户资金变动主推：仅在资金真正发生变化时打印"""
+    avail = getattr(accountInfo, 'm_dAvailable', None)
+    if avail is None: return
+    try:
+        avail = float(avail)
+    except: return
+
+    if C.last_available < 0:
+        # 首次回调，只记录资金，不打印表格（因为 init 里已经打印过一次了）
+        C.last_available = avail
+    elif abs(avail - C.last_available) > 1e-6:
+        # 资金发生变动（有挂单、撤单或成交）
+        _clear_log()
+        print(f"\n[{time.strftime('%H:%M:%S')}] [资金变动] 可用资金: {C.last_available:.2f} -> {avail:.2f}")
+        C.last_available = avail
+        print_active_orders(C)
+
+
+def _get_side(o):
+    """判断买卖方向"""
+    opt_name = getattr(o, 'm_strOptName', '') or ''
+    if '买' in opt_name: return 'buy'
+    if '卖' in opt_name: return 'sell'
+
+    flag = getattr(o, 'm_nOffsetFlag', None)
+    if flag == 48: return 'buy'
+    if flag == 49: return 'sell'
+    return None
+
+
+def print_active_orders(C):
+    """核心统计逻辑，直接 print 表格到日志"""
+    summary = {}
+    try:
+        orders = get_trade_detail_data(C.acct, C.acct_type, 'order')
+    except Exception as e:
+        print(f"获取委托数据失败: {e}")
+        return
+
+    if orders:
+        for o in orders:
+            status = getattr(o, 'm_nOrderStatus', 0)
+            # 过滤：54-已撤，56-已成，57-废单
+            if status in (54, 56, 57):
+                continue
+
+            vol_orig = int(getattr(o, 'm_nVolumeTotalOriginal', 0) or 0)
+            vol_traded = int(getattr(o, 'm_nVolumeTraded', 0) or 0)
+
+            cancel_amt = getattr(o, 'm_dCancelAmount', 0) or 0
+            try: cancel_vol = int(round(float(cancel_amt)))
+            except: cancel_vol = 0
+
+            remain_vol = vol_orig - vol_traded - cancel_vol
+            if remain_vol <= 0:
+                continue
+
+            side = _get_side(o)
+            if side is None:
+                continue
+
+            price = getattr(o, 'm_dLimitPrice', 0.0) or 0.0
+            try: price = round(float(price), 3)
+            except: price = 0.0
+
+            if price not in summary:
+                summary[price] = {'buy': 0, 'sell': 0}
+            summary[price][side] += remain_vol
+
+    pre_close = getattr(C, 'pre_close', None)
+
+    # 打印表头（增加升跌格数列）
+    print("================ 实时分档委托剩余量 ================")
+    print(f"{'序号':>4} | {'价格':>8} | {'升跌格数':>10} | {'限价买入':>10} | {'限价卖出':>10} | {'总计':>10}")
+    print("-" * 72)
+
+    total_buy = 0
+    total_sell = 0
+
+    if summary:
+        # 按价格从高到低排序，并编号
+        for idx, price in enumerate(sorted(summary.keys(), reverse=True), start=1):
+            buy_vol = summary[price]['buy']
+            sell_vol = summary[price]['sell']
+            total_vol = buy_vol + sell_vol
+
+            total_buy += buy_vol
+            total_sell += sell_vol
+
+            # 升跌格数 = (价格 - 昨收) / 0.001
+            if pre_close and pre_close > 0:
+                diff_grid = round((price - pre_close) / 0.001)
+                grid_str = f"{diff_grid:>+10d}"
+            else:
+                grid_str = f"{'N/A':>10}"
+
+            print(f"{idx:>4d} | {price:>8.3f} | {grid_str} | {buy_vol:>10d} | {sell_vol:>10d} | {total_vol:>10d}")
+
+    total_all = total_buy + total_sell
+    print("-" * 72)
+    print(f"{'总计':>4} | {'':>8} | {'':>10} | {total_buy:>10d} | {total_sell:>10d} | {total_all:>10d}")
+    print("==================================================\n")
